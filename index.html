@@ -1249,14 +1249,108 @@ function oppHTML() {
 // y gráfica comparativa con el recorrido de todas las acciones, un color por cada una.
 // ═══════════════════════════════════════════════════════════
 const TOT_RANGES = { '1y': ['1A', '1wk'], '3y': ['3A', '1wk'], '5y': ['5A', '1wk'], '10y': ['10A', '1mo'] };
-state._tot = { range: '5y', log: false, sort: { col: 'total', dir: -1 }, series: {}, loading: false, done: 0, total: 0, hidden: {} };
+state._tot = { range: '5y', log: false, sort: { col: 'total', dir: -1 }, series: {}, loading: false, done: 0, total: 0, hidden: {},
+  src: 'web', net: false, divs: {}, divLoading: false, divDone: 0, divTotal: 0, open: {} };
 const totColor = i => `hsl(${Math.round((i * 137.508) % 360)},68%,${i % 2 ? 40 : 50}%)`;
 const totPct = (v, d = 1) => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(d) + '%';
 const totCol = v => (v >= 0 ? '#16a34a' : '#dc2626');
 
 function totTickers() { return [...new Set(state.positions.map(p => p.ticker))]; }
 
+// Registros propios (lo que hay en la pestaña Dividendos): importe × acciones − comisión
+const totMine = tk => (state.dividends || []).filter(d => d.ticker === tk)
+  .reduce((s, d) => s + toEUR((d.amount || 0) * (d.shares || 0) - (d.fee || 0), d.currency), 0);
+
+// Acciones que se tenían en cada momento: transacciones (BUY/SELL) o, si no las hay, fecha de entrada + acciones actuales
+function totTimeline(ticker, pos) {
+  const txs = (state.transactions || []).filter(t => t.ticker === ticker && (t.type === 'BUY' || t.type === 'SELL') && t.shares)
+    .map(t => ({ d: String(t.date).slice(0, 10), sh: (t.type === 'BUY' ? 1 : -1) * Math.abs(+t.shares) }))
+    .sort((a, b) => a.d.localeCompare(b.d));
+  const net = txs.reduce((s, e) => s + e.sh, 0);
+  const cur = pos ? +pos.shares || 0 : 0;
+  const entry = pos && pos.date ? String(pos.date).slice(0, 10) : null;
+  if (txs.length) {
+    if (!pos || Math.abs(net - cur) <= 1e-6 + 0.005 * cur) return { ev: txs, fromTx: true, note: '' };
+    if (net < cur) {
+      const d0 = entry && entry < txs[0].d ? entry : txs[0].d;
+      return { ev: [{ d: d0, sh: cur - net }, ...txs], fromTx: false, note: 'Transacciones incompletas: las acciones sin transacción se suponen desde la fecha de entrada.' };
+    }
+  }
+  if (!pos) return { ev: txs, fromTx: true, note: '' };
+  if (!entry) return { ev: [], fromTx: false, note: 'Sin fecha de entrada: no se pueden calcular los dividendos.' };
+  return { ev: [{ d: entry, sh: cur }], fromTx: false, note: txs.length ? 'Las transacciones no cuadran con las acciones actuales: se usa la fecha de entrada y las acciones actuales.' : '' };
+}
+
+// Dividendos de internet × acciones que se tenían el día ex-dividendo (cobra quien compró antes de esa fecha)
+function totDivCalc(ticker, pos) {
+  const D = state._tot.divs[ticker];
+  if (!D) return { loading: true };
+  if (D === 'fail') return { fail: true };
+  const tl = totTimeline(ticker, pos);
+  const today = new Date().toISOString().slice(0, 10);
+  const ret = retencionOrigenPct(ticker, D.cur);
+  const pays = []; let gross = 0, net = 0;
+  D.list.forEach(dv => {
+    const d = new Date(dv.t).toISOString().slice(0, 10);
+    if (d > today) return;
+    let sh = tl.ev.filter(e => e.d < d).reduce((s, e) => s + e.sh, 0);
+    if (tl.fromTx) sh *= (D.splits || []).filter(sp => sp.t > dv.t).reduce((f, sp) => f * sp.num / sp.den, 1);   // dividendos ajustados por splits
+    if (!(sh > 1e-9)) return;
+    const g = toEUR(sh * dv.amount, D.cur), n = g * (1 - ret);
+    gross += g; net += n; pays.push({ d, sh, per: dv.amount, cur: D.cur, g, n });
+  });
+  return { gross, net, pays, note: tl.note, ret, cur: D.cur };
+}
+
+async function totFetchDivs(ticker) {
+  const cache = ls.get('km_div_hist_v1', {});
+  const c = cache[ticker];
+  if (c && Date.now() - c.ts < 24 * 3600e3) return c;
+  const j = await fetchYahooChartJSON(ticker, 'max', '1mo', true);
+  const r = j?.chart?.result?.[0];
+  if (!r) return null;
+  let cur = r.meta?.currency || 'EUR', div = 1;
+  if (cur === 'GBp' || cur === 'GBX') { cur = 'GBP'; div = 100; }
+  else if (!r.meta?.currency && ticker.toUpperCase().endsWith('.L')) { cur = 'GBP'; div = 100; }
+  const list = Object.values(r.events?.dividends || {}).map(e => ({ t: e.date * 1000, amount: e.amount / div }))
+    .filter(e => e.amount > 0 && isFinite(e.t)).sort((a, b) => a.t - b.t);
+  const splits = Object.values(r.events?.splits || {}).map(e => ({ t: e.date * 1000, num: +e.numerator, den: +e.denominator }))
+    .filter(e => e.num > 0 && e.den > 0 && isFinite(e.t));
+  const out = { ts: Date.now(), cur, list, splits };
+  const cc = ls.get('km_div_hist_v1', {}); cc[ticker] = out; ls.set('km_div_hist_v1', cc);
+  return out;
+}
+
+// Todos los valores con dividendos que hay que calcular: los de la cartera + los que ya se vendieron
+function totAllDivTickers() {
+  const open = new Set(state.positions.map(p => p.ticker));
+  const closed = new Set((state.transactions || []).filter(t => (t.type === 'BUY' || t.type === 'SELL') && !open.has(t.ticker)).map(t => t.ticker));
+  return { open: [...open], closed: [...closed] };
+}
+
+async function totLoadDivs() {
+  const t = state._tot;
+  if (t.divLoading) return;
+  const { open, closed } = totAllDivTickers();
+  const todo = [...open, ...closed].filter(x => !t.divs[x] || t.divs[x] === 'fail');
+  if (!todo.length) return;
+  t.divLoading = true; t.divDone = 0; t.divTotal = todo.length;
+  let i = 0;
+  const worker = async () => {
+    while (i < todo.length) {
+      const tk = todo[i++];
+      let d = null;
+      try { d = await totFetchDivs(tk); } catch (e) {}
+      t.divs[tk] = d || 'fail';
+      t.divDone++; totRender();
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  t.divLoading = false; totRender();
+}
+
 function totRows() {
+  const t = state._tot;
   const seen = new Set();
   const rows = [];
   state.positions.forEach(p => {
@@ -1265,21 +1359,39 @@ function totRows() {
     const inv = same.reduce((s, q) => s + posToEUR(q.shares * q.avg_cost, q), 0);
     const px = state.priceCache[p.ticker];
     const val = same.reduce((s, q) => s + (px ? priceToEUR(q.shares * px, q) : posToEUR(q.shares * q.avg_cost, q)), 0);
-    const divs = (state.dividends || []).filter(d => d.ticker === p.ticker)
-      .reduce((s, d) => s + toEUR((d.amount || 0) * (d.shares || 0) - (d.fee || 0), d.currency), 0);
+    const shares = same.reduce((s, q) => s + (+q.shares || 0), 0);
+    const mine = totMine(p.ticker);
+    let divs = mine, divState = 'mine', calc = null;
+    if (t.src === 'web') {
+      calc = totDivCalc(p.ticker, { shares, date: same.map(q => q.date).filter(Boolean).sort()[0] });
+      if (calc.loading) { divs = 0; divState = 'loading'; }
+      else if (calc.fail) { divs = mine; divState = 'fail'; }
+      else { divs = t.net ? calc.net : calc.gross; divState = 'web'; }
+    }
     const pnl = val - inv;
     rows.push({
-      ticker: p.ticker, name: p.name || '', shares: same.reduce((s, q) => s + (+q.shares || 0), 0),
-      inv, val, pnl, pnlPct: inv ? pnl / inv * 100 : 0, divs, total: pnl + divs, totalPct: inv ? (pnl + divs) / inv * 100 : 0,
+      ticker: p.ticker, name: p.name || '', shares, inv, val, pnl, pnlPct: inv ? pnl / inv * 100 : 0,
+      divs, divState, calc, mine, total: pnl + divs, totalPct: inv ? (pnl + divs) / inv * 100 : 0,
       noPrice: !px, color: totColor(rows.length)
     });
   });
-  // Dividendos de valores que ya no están en cartera
-  const closed = (state.dividends || []).filter(d => !seen.has(d.ticker))
-    .reduce((s, d) => s + toEUR((d.amount || 0) * (d.shares || 0) - (d.fee || 0), d.currency), 0);
-  const { col, dir } = state._tot.sort;
+  // Valores que ya no están en cartera: solo cuentan sus dividendos
+  const { closed } = totAllDivTickers();
+  const closedSet = new Set([...closed, ...(state.dividends || []).map(d => d.ticker).filter(x => !seen.has(x))]);
+  const closedRows = [...closedSet].filter(tk => !seen.has(tk)).map(tk => {
+    const mine = totMine(tk), hasTx = closed.includes(tk);
+    let divs = mine, divState = 'mine', calc = null;
+    if (t.src === 'web' && hasTx) {
+      calc = totDivCalc(tk, null);
+      if (calc.loading) { divs = 0; divState = 'loading'; }
+      else if (calc.fail) { divs = mine; divState = 'fail'; }
+      else { divs = t.net ? calc.net : calc.gross; divState = 'web'; }
+    }
+    return { ticker: tk, divs, divState, calc, mine };
+  }).filter(r => r.divs > 0.005 || r.divState === 'loading').sort((a, b) => b.divs - a.divs);
+  const { col, dir } = t.sort;
   rows.sort((a, b) => col === 'ticker' ? dir * a.ticker.localeCompare(b.ticker) : dir * ((a[col] ?? 0) - (b[col] ?? 0)));
-  return { rows, closed };
+  return { rows, closedRows };
 }
 
 // ── datos de la gráfica (Edge Function 'quotes' → Yahoo) ──
@@ -1315,12 +1427,15 @@ function openTotModal() {
   openModal('<div id="tot-root"></div>');
   const box = document.getElementById('modal-box');
   box.style.maxWidth = '1100px'; box.style.width = '96vw'; box.style.maxHeight = '92vh'; box.style.overflowY = 'auto';
-  totRender(); totLoad(t.range);
+  totRender(); totLoad(t.range); if (t.src === 'web') totLoadDivs();
 }
 function totRender() { const el = document.getElementById('tot-root'); if (el) el.innerHTML = totHTML(); }
 function totSetRange(r) { state._tot.range = r; totRender(); totLoad(r); }
 function totSetLog(v) { state._tot.log = !!v; totRender(); }
 function totSort(col) { const s = state._tot.sort; s.dir = s.col === col ? -s.dir : (col === 'ticker' ? 1 : -1); s.col = col; totRender(); }
+function totSetSrc(v) { state._tot.src = v; totRender(); if (v === 'web') totLoadDivs(); }
+function totSetNet(v) { state._tot.net = !!v; totRender(); }
+function totOpen(tk) { const o = state._tot.open; if (o[tk]) delete o[tk]; else o[tk] = true; totRender(); }
 function totToggle(tk) { const h = state._tot.hidden; if (h[tk]) delete h[tk]; else h[tk] = true; totRender(); }
 function totAll(show) { const h = state._tot.hidden = {}; if (!show) totTickers().forEach(tk => { h[tk] = true; }); totRender(); }
 
@@ -1393,23 +1508,47 @@ function totLeave() {
 }
 
 // ── ventana ──
+function totDetailHTML(r) {
+  const c = r.calc;
+  if (!c || !c.pays) return `<div style="font-size:12px;color:#64748b">${r.divState === 'fail' ? 'No se pudo obtener el histórico de dividendos de internet; se usan tus registros.' : r.divState === 'mine' ? 'Importe según tus registros de la pestaña Dividendos.' : '⏳ Calculando…'}</div>`;
+  const fmtD = d => d.split('-').reverse().join('/');
+  const lines = c.pays.slice().reverse().map(p => `<tr><td>${fmtD(p.d)}</td><td style="text-align:right">${state.privacyMode ? '•••' : (+p.sh).toLocaleString('es-ES', { maximumFractionDigits: 4 })}</td>
+      <td style="text-align:right">${(+p.per).toLocaleString('es-ES', { maximumFractionDigits: 4 })} ${esc(p.cur)}</td><td style="text-align:right">${fmtEUR(p.g)}</td><td style="text-align:right;font-weight:600">${fmtEUR(p.n)}</td></tr>`).join('');
+  return `<div style="font-size:12px;margin-bottom:6px"><b>${c.pays.length}</b> pagos desde que entró en cartera · bruto <b>${fmtEUR(c.gross)}</b> · neto de retención en origen (${(c.ret * 100).toFixed(1).replace('.0', '')}%) <b>${fmtEUR(c.net)}</b>
+      · tus registros: <b>${fmtEUR(r.mine)}</b>${Math.abs(r.mine - c.gross) > 0.5 ? ` <span style="color:#b45309">(diferencia ${fmtEUR(c.gross - r.mine)})</span>` : ''}</div>
+    ${c.note ? `<div style="font-size:11px;color:#b45309;margin-bottom:6px">⚠️ ${esc(c.note)}</div>` : ''}
+    ${c.pays.length ? `<div style="max-height:220px;overflow:auto"><table style="min-width:520px;font-size:11px"><thead><tr><th>Fecha ex-dividendo</th><th style="text-align:right">Acciones en esa fecha</th><th style="text-align:right">Dividendo/acción</th><th style="text-align:right">Bruto</th><th style="text-align:right">Neto</th></tr></thead><tbody>${lines}</tbody></table></div>` : '<div style="font-size:12px;color:#64748b">Sin dividendos desde la fecha de entrada.</div>'}`;
+}
+
 function totHTML() {
-  const t = state._tot, { rows, closed } = totRows();
+  const t = state._tot, { rows, closedRows } = totRows();
   const colors = {}; rows.forEach(r => { colors[r.ticker] = r.color; });
   const sum = k => rows.reduce((s, r) => s + r[k], 0);
-  const inv = sum('inv'), val = sum('val'), pnl = sum('pnl'), divs = sum('divs') + closed, total = pnl + divs;
+  const closedDivs = closedRows.reduce((s, r) => s + r.divs, 0);
+  const inv = sum('inv'), val = sum('val'), pnl = sum('pnl'), divs = sum('divs') + closedDivs, total = pnl + divs;
+  const divLoading = t.src === 'web' && (rows.some(r => r.divState === 'loading') || closedRows.some(r => r.divState === 'loading'));
   const kpi = (l, v, c, sub) => `<div class="metric-card" style="border-left:3px solid ${c};min-width:0;overflow:hidden"><div class="metric-label">${l}</div><div class="metric-value" style="color:${c}">${v}</div>${sub || ''}</div>`;
   const sgn = v => (v >= 0 ? '+' : '−') + fmtEUR(Math.abs(v));
+  const srcTxt = t.src === 'web' ? `histórico de internet · ${t.net ? 'neto de retención' : 'bruto'}` : 'según tus registros';
   const kpis = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:10px 0 14px">
     ${kpi('INVERTIDO', fmtEUR(inv), '#2563eb')}
     ${kpi('VALOR ACTUAL ACCIONES', fmtEUR(val), '#0284c7')}
     ${kpi('G/P POR PRECIO', sgn(pnl), totCol(pnl), `<div style="font-size:11px;font-weight:600;color:${totCol(pnl)}">${inv ? totPct(pnl / inv * 100, 2) : ''}</div>`)}
-    ${kpi('DIVIDENDOS COBRADOS', fmtEUR(divs), '#16a34a')}
-    ${kpi('TOTAL GANADO', sgn(total), totCol(total), `<div style="font-size:11px;font-weight:600;color:${totCol(total)}">${inv ? totPct(total / inv * 100, 2) : ''} sobre lo invertido</div>`)}
+    ${kpi('DIVIDENDOS COBRADOS', divLoading ? '⏳ …' : fmtEUR(divs), '#16a34a', `<div style="font-size:11px;color:#64748b">${divLoading ? `calculando ${t.divDone}/${t.divTotal}` : srcTxt}</div>`)}
+    ${kpi('TOTAL GANADO', divLoading ? '⏳ …' : sgn(total), totCol(total), `<div style="font-size:11px;font-weight:600;color:${totCol(total)}">${divLoading ? '' : (inv ? totPct(total / inv * 100, 2) + ' sobre lo invertido' : '')}</div>`)}
   </div>`;
+
+  const seg = (cur, opts) => opts.map(([v, l, fn]) => `<button class="${cur === v ? 'btn' : 'btn-gray'}" style="padding:4px 10px;font-size:11px" onclick="${fn}">${l}</button>`).join('');
+  const controls = `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+      <span style="font-size:12px;font-weight:600">Dividendos:</span>
+      <div style="display:flex;gap:4px">${seg(t.src, [['web', '🌐 Histórico de internet', "totSetSrc('web')"], ['mine', '📝 Mis registros', "totSetSrc('mine')"]])}</div>
+      ${t.src === 'web' ? `<div style="display:flex;gap:4px">${seg(t.net, [[false, 'Bruto', 'totSetNet(false)'], [true, 'Neto de retención en origen', 'totSetNet(true)']])}</div>` : ''}
+      <span style="font-size:11px;color:#94a3b8">Clic en un importe de dividendos para ver el detalle de cada pago.</span></div>`;
 
   const arrow = c => t.sort.col === c ? (t.sort.dir > 0 ? ' ▲' : ' ▼') : '';
   const th = (c, l, left) => `<th style="cursor:pointer;white-space:nowrap;${left ? '' : 'text-align:right'}" onclick="totSort('${c}')">${l}${arrow(c)}</th>`;
+  const divCell = r => `<td style="text-align:right;color:#16a34a;font-weight:600;cursor:pointer;white-space:nowrap" onclick="totOpen('${esc(r.ticker)}')" title="Ver detalle">${r.divState === 'loading' ? '<span style="color:#94a3b8">⏳</span>' : fmtEUR(r.divs)}${r.divState === 'fail' ? ' <span title="Sin datos de internet: se usan tus registros" style="color:#b45309">⚠️</span>' : ''} <span style="font-size:9px;color:#94a3b8">${t.open[r.ticker] ? '▲' : '▼'}</span></td>`;
+  const detail = r => t.open[r.ticker] ? `<tr><td colspan="10" style="background:rgba(148,163,184,.08);padding:10px 14px">${totDetailHTML(r)}</td></tr>` : '';
   const body = rows.map(r => `<tr>
       <td style="white-space:nowrap"><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${r.color};margin-right:6px;vertical-align:middle"></span><b style="color:#1d4ed8">${esc(r.ticker)}</b></td>
       <td style="max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px">${esc(r.name)}</td>
@@ -1418,14 +1557,14 @@ function totHTML() {
       <td style="text-align:right">${fmtEUR(r.val)}${r.noPrice ? ' <span title="Sin precio en vivo: se usa el coste" style="color:#b45309">*</span>' : ''}</td>
       <td style="text-align:right;font-weight:600;color:${totCol(r.pnl)}">${sgn(r.pnl)}</td>
       <td style="text-align:right;color:${totCol(r.pnl)}">${totPct(r.pnlPct)}</td>
-      <td style="text-align:right;color:#16a34a;font-weight:600">${fmtEUR(r.divs)}</td>
-      <td style="text-align:right;font-weight:700;color:${totCol(r.total)}">${sgn(r.total)}</td>
-      <td style="text-align:right;font-weight:700;color:${totCol(r.total)}">${totPct(r.totalPct)}</td></tr>`).join('');
-  const closedRow = closed > 0.005 ? `<tr style="color:#64748b"><td colspan="2" style="font-size:12px">Posiciones ya cerradas (solo dividendos cobrados)</td><td></td><td></td><td></td><td></td><td></td>
-      <td style="text-align:right;color:#16a34a;font-weight:600">${fmtEUR(closed)}</td><td style="text-align:right;font-weight:700;color:${totCol(closed)}">${sgn(closed)}</td><td></td></tr>` : '';
+      ${divCell(r)}
+      <td style="text-align:right;font-weight:700;color:${totCol(r.total)}">${r.divState === 'loading' ? '…' : sgn(r.total)}</td>
+      <td style="text-align:right;font-weight:700;color:${totCol(r.total)}">${r.divState === 'loading' ? '…' : totPct(r.totalPct)}</td></tr>${detail(r)}`).join('');
+  const closedBody = closedRows.map(r => `<tr style="color:#64748b"><td style="white-space:nowrap"><b>${esc(r.ticker)}</b></td><td colspan="6" style="font-size:12px">Posición ya cerrada (solo dividendos cobrados)</td>
+      ${divCell(r)}<td style="text-align:right;font-weight:700;color:${totCol(r.divs)}">${r.divState === 'loading' ? '…' : sgn(r.divs)}</td><td></td></tr>${detail(r)}`).join('');
   const foot = `<tr style="font-weight:800"><td colspan="3">TOTAL</td><td style="text-align:right">${fmtEUR(inv)}</td><td style="text-align:right">${fmtEUR(val)}</td>
       <td style="text-align:right;color:${totCol(pnl)}">${sgn(pnl)}</td><td style="text-align:right;color:${totCol(pnl)}">${inv ? totPct(pnl / inv * 100) : ''}</td>
-      <td style="text-align:right;color:#16a34a">${fmtEUR(divs)}</td><td style="text-align:right;color:${totCol(total)}">${sgn(total)}</td><td style="text-align:right;color:${totCol(total)}">${inv ? totPct(total / inv * 100) : ''}</td></tr>`;
+      <td style="text-align:right;color:#16a34a">${divLoading ? '⏳' : fmtEUR(divs)}</td><td style="text-align:right;color:${totCol(total)}">${divLoading ? '…' : sgn(total)}</td><td style="text-align:right;color:${totCol(total)}">${divLoading ? '' : (inv ? totPct(total / inv * 100) : '')}</td></tr>`;
 
   const S = t.series[t.range] || {};
   const rangeBtns = Object.entries(TOT_RANGES).map(([k, [l]]) => `<button class="${t.range === k ? 'btn' : 'btn-gray'}" style="padding:4px 10px;font-size:11px" onclick="totSetRange('${k}')">${l}</button>`).join('');
@@ -1442,11 +1581,11 @@ function totHTML() {
       <h3 style="margin:0;flex:1">📈 Totales de la cartera</h3>
       <button class="btn-gray" style="padding:5px 10px;font-size:12px" onclick="closeModal()">✕ Cerrar</button>
     </div>
-    ${kpis}
+    ${kpis}${controls}
     <div style="overflow-x:auto;margin-bottom:6px"><table style="min-width:900px">
       <thead><tr>${th('ticker', 'Acción', true)}<th>Empresa</th>${th('shares', 'Acciones')}${th('inv', 'Invertido')}${th('val', 'Valor actual')}${th('pnl', 'G/P precio €')}${th('pnlPct', 'G/P %')}${th('divs', 'Dividendos')}${th('total', 'Total ganado €')}${th('totalPct', 'Total %')}</tr></thead>
-      <tbody>${body}${closedRow}</tbody><tfoot>${foot}</tfoot></table></div>
-    <div style="font-size:11px;color:#94a3b8;margin-bottom:14px"><b>Total ganado</b> = (valor actual − invertido) + dividendos cobrados (netos de comisiones). No incluye ventas ya realizadas. ${rows.some(r => r.noPrice) ? '<span style="color:#b45309">*</span> Sin precio en vivo: se usa el coste.' : ''}</div>
+      <tbody>${body}${closedBody}</tbody><tfoot>${foot}</tfoot></table></div>
+    <div style="font-size:11px;color:#94a3b8;margin-bottom:14px"><b>Total ganado</b> = (valor actual − invertido) + dividendos cobrados. Con «histórico de internet», cada dividendo (fecha ex-dividendo e importe por acción, de Yahoo Finance) se multiplica por las acciones que tenías ese día según tus transacciones o tu fecha de entrada; solo cobra quien compró antes de la fecha ex-dividendo. Se convierte a euros al cambio actual. No incluye ventas ya realizadas. ${rows.some(r => r.noPrice) ? '<span style="color:#b45309">*</span> Sin precio en vivo: se usa el coste.' : ''}</div>
     <div style="border:1px solid rgba(148,163,184,.35);border-radius:10px;padding:12px">
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
         <b style="font-size:13px">Recorrido de las acciones</b><span style="font-size:11px;color:#94a3b8">variación % desde el inicio del periodo</span><span style="flex:1"></span>
