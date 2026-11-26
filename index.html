@@ -1243,6 +1243,223 @@ function oppHTML() {
 }
 </script>
 <script>
+// ═══════════════════════════════════════════════════════════
+// 📈 TOTALES (pestaña Cartera)
+// Tabla con lo ganado hasta hoy por cada acción (G/P por precio + dividendos cobrados)
+// y gráfica comparativa con el recorrido de todas las acciones, un color por cada una.
+// ═══════════════════════════════════════════════════════════
+const TOT_RANGES = { '1y': ['1A', '1wk'], '3y': ['3A', '1wk'], '5y': ['5A', '1wk'], '10y': ['10A', '1mo'] };
+state._tot = { range: '5y', log: false, sort: { col: 'total', dir: -1 }, series: {}, loading: false, done: 0, total: 0, hidden: {} };
+const totColor = i => `hsl(${Math.round((i * 137.508) % 360)},68%,${i % 2 ? 40 : 50}%)`;
+const totPct = (v, d = 1) => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(d) + '%';
+const totCol = v => (v >= 0 ? '#16a34a' : '#dc2626');
+
+function totTickers() { return [...new Set(state.positions.map(p => p.ticker))]; }
+
+function totRows() {
+  const seen = new Set();
+  const rows = [];
+  state.positions.forEach(p => {
+    if (seen.has(p.ticker)) return; seen.add(p.ticker);
+    const same = state.positions.filter(q => q.ticker === p.ticker);
+    const inv = same.reduce((s, q) => s + posToEUR(q.shares * q.avg_cost, q), 0);
+    const px = state.priceCache[p.ticker];
+    const val = same.reduce((s, q) => s + (px ? priceToEUR(q.shares * px, q) : posToEUR(q.shares * q.avg_cost, q)), 0);
+    const divs = (state.dividends || []).filter(d => d.ticker === p.ticker)
+      .reduce((s, d) => s + toEUR((d.amount || 0) * (d.shares || 0) - (d.fee || 0), d.currency), 0);
+    const pnl = val - inv;
+    rows.push({
+      ticker: p.ticker, name: p.name || '', shares: same.reduce((s, q) => s + (+q.shares || 0), 0),
+      inv, val, pnl, pnlPct: inv ? pnl / inv * 100 : 0, divs, total: pnl + divs, totalPct: inv ? (pnl + divs) / inv * 100 : 0,
+      noPrice: !px, color: totColor(rows.length)
+    });
+  });
+  // Dividendos de valores que ya no están en cartera
+  const closed = (state.dividends || []).filter(d => !seen.has(d.ticker))
+    .reduce((s, d) => s + toEUR((d.amount || 0) * (d.shares || 0) - (d.fee || 0), d.currency), 0);
+  const { col, dir } = state._tot.sort;
+  rows.sort((a, b) => col === 'ticker' ? dir * a.ticker.localeCompare(b.ticker) : dir * ((a[col] ?? 0) - (b[col] ?? 0)));
+  return { rows, closed };
+}
+
+// ── datos de la gráfica (Edge Function 'quotes' → Yahoo) ──
+async function totLoad(range) {
+  const t = state._tot;
+  if (t.loading) return;
+  t.series[range] = t.series[range] || {};
+  const tickers = totTickers().filter(x => !t.series[range][x]);
+  if (!tickers.length) return;
+  const interval = TOT_RANGES[range][1];
+  t.loading = true; t.done = 0; t.total = tickers.length;
+  let i = 0;
+  const worker = async () => {
+    while (i < tickers.length) {
+      const tk = tickers[i++];
+      let pts = null;
+      try {
+        const j = await fetchYahooChartJSON(tk, range, interval);
+        const r = j?.chart?.result?.[0], ts = r?.timestamp || [], cl = r?.indicators?.quote?.[0]?.close || [];
+        pts = []; ts.forEach((x, k) => { if (cl[k] != null && cl[k] > 0) pts.push([x * 1000, cl[k]]); });
+      } catch (e) {}
+      t.series[range][tk] = pts && pts.length >= 3 ? pts : 'fail';
+      t.done++; totRender();
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  t.loading = false; totRender();
+}
+
+function openTotModal() {
+  const t = state._tot;
+  Object.keys(t.series).forEach(r => Object.keys(t.series[r]).forEach(k => { if (t.series[r][k] === 'fail') delete t.series[r][k]; }));
+  openModal('<div id="tot-root"></div>');
+  const box = document.getElementById('modal-box');
+  box.style.maxWidth = '1100px'; box.style.width = '96vw'; box.style.maxHeight = '92vh'; box.style.overflowY = 'auto';
+  totRender(); totLoad(t.range);
+}
+function totRender() { const el = document.getElementById('tot-root'); if (el) el.innerHTML = totHTML(); }
+function totSetRange(r) { state._tot.range = r; totRender(); totLoad(r); }
+function totSetLog(v) { state._tot.log = !!v; totRender(); }
+function totSort(col) { const s = state._tot.sort; s.dir = s.col === col ? -s.dir : (col === 'ticker' ? 1 : -1); s.col = col; totRender(); }
+function totToggle(tk) { const h = state._tot.hidden; if (h[tk]) delete h[tk]; else h[tk] = true; totRender(); }
+function totAll(show) { const h = state._tot.hidden = {}; if (!show) totTickers().forEach(tk => { h[tk] = true; }); totRender(); }
+
+// ── gráfica ──
+function totChartHTML(colors) {
+  const t = state._tot, S = t.series[t.range] || {};
+  const lines = totTickers().filter(tk => Array.isArray(S[tk]) && !t.hidden[tk]).map(tk => {
+    const base = S[tk][0][1];
+    return { tk, color: colors[tk], pts: S[tk].map(p => [p[0], p[1] / base]) };
+  });
+  const msg = x => `<div style="padding:50px 10px;text-align:center;color:#94a3b8;font-size:13px">${x}</div>`;
+  if (!lines.length) return t.loading ? msg(`⏳ Cargando histórico… ${t.done}/${t.total}`) : msg('No hay datos que mostrar (o todas las acciones están ocultas).');
+
+  const W = 1000, H = 380, PL = 52, PR = 12, PT = 14, PB = 26, gW = W - PL - PR, gH = H - PT - PB;
+  const t0 = Math.min(...lines.map(l => l.pts[0][0])), t1 = Math.max(...lines.map(l => l.pts[l.pts.length - 1][0]));
+  const f = r => t.log ? Math.log(r) : r - 1;                 // valor que se dibuja
+  let lo = Infinity, hi = -Infinity;
+  lines.forEach(l => l.pts.forEach(p => { const v = f(p[1]); if (v < lo) lo = v; if (v > hi) hi = v; }));
+  lo = Math.min(lo, 0); hi = Math.max(hi, 0);
+  const pad = (hi - lo || 1) * 0.05; lo -= pad; hi += pad;
+  const toX = x => PL + (t1 === t0 ? 0 : (x - t0) / (t1 - t0) * gW);
+  const toY = v => PT + gH - (v - lo) / (hi - lo) * gH;
+  const lab = v => totPct((t.log ? Math.exp(v) : v + 1) * 100 - 100, 0);
+
+  const yT = [0, 1, 2, 3, 4, 5].map(k => { const v = lo + (hi - lo) * k / 5, y = toY(v);
+    return `<line x1="${PL}" y1="${y.toFixed(1)}" x2="${W - PR}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,.25)"/>
+            <text x="${PL - 6}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="10" fill="#94a3b8">${lab(v)}</text>`; }).join('');
+  const xT = [0, .2, .4, .6, .8, 1].map(k => { const x = t0 + (t1 - t0) * k;
+    return `<text x="${toX(x).toFixed(1)}" y="${H - 8}" text-anchor="${k === 0 ? 'start' : k === 1 ? 'end' : 'middle'}" font-size="10" fill="#94a3b8">${new Date(x).toLocaleDateString('es-ES', { month: 'short', year: '2-digit' })}</text>`; }).join('');
+  const paths = lines.map(l => `<polyline points="${l.pts.map(p => `${toX(p[0]).toFixed(1)},${toY(f(p[1])).toFixed(1)}`).join(' ')}" fill="none" stroke="${l.color}" stroke-width="1.6" stroke-linejoin="round" opacity=".92"/>`).join('');
+
+  window._totChart = { W, PL, PT, gW, gH, t0, t1, lines, f, toY, toX };
+  return `<svg id="tot_svg" viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;touch-action:pan-y"
+      onmousemove="totHover(event)" ontouchmove="totHover(event)" onmouseleave="totLeave()">
+      ${yT}${xT}
+      <line x1="${PL}" y1="${toY(0).toFixed(1)}" x2="${W - PR}" y2="${toY(0).toFixed(1)}" stroke="#64748b" stroke-width="1" stroke-dasharray="4,3"/>
+      ${paths}
+      <line id="tot_v" x1="0" y1="${PT}" x2="0" y2="${PT + gH}" stroke="#94a3b8" stroke-dasharray="3,2" display="none"/>
+      <circle id="tot_dot" r="4.5" stroke="#fff" stroke-width="1.5" display="none"/>
+      <text id="tot_tip" x="${PL + 6}" y="${PT + 12}" font-size="12" font-weight="700" fill="#334155"></text>
+    </svg>`;
+}
+
+function totHover(evt) {
+  const c = window._totChart, svg = document.getElementById('tot_svg');
+  if (!c || !svg) return;
+  const r = svg.getBoundingClientRect();
+  const cx = evt.touches ? evt.touches[0].clientX : evt.clientX, cy = evt.touches ? evt.touches[0].clientY : evt.clientY;
+  const x = (cx - r.left) / r.width * c.W, y = (cy - r.top) / r.height * svg.viewBox.baseVal.height;
+  const tt = c.t0 + (x - c.PL) / c.gW * (c.t1 - c.t0);
+  let best = null;
+  c.lines.forEach(l => {
+    let lo = 0, hi = l.pts.length - 1;                          // búsqueda binaria del punto más cercano en el tiempo
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; if (l.pts[m][0] < tt) lo = m; else hi = m; }
+    const p = Math.abs(l.pts[lo][0] - tt) <= Math.abs(l.pts[hi][0] - tt) ? l.pts[lo] : l.pts[hi];
+    const py = c.toY(c.f(p[1])), d = Math.abs(py - y);
+    if (!best || d < best.d) best = { d, l, p, py };
+  });
+  if (!best) return;
+  const px = c.toX(best.p[0]);
+  const v = document.getElementById('tot_v'), dot = document.getElementById('tot_dot'), tip = document.getElementById('tot_tip');
+  v.setAttribute('x1', px); v.setAttribute('x2', px); v.removeAttribute('display');
+  dot.setAttribute('cx', px); dot.setAttribute('cy', best.py); dot.setAttribute('fill', best.l.color); dot.removeAttribute('display');
+  tip.setAttribute('fill', best.l.color);
+  tip.textContent = `${best.l.tk} · ${new Date(best.p[0]).toLocaleDateString('es-ES', { day: '2-digit', month: 'short', year: 'numeric' })} · ${totPct((best.p[1] - 1) * 100)}`;
+}
+function totLeave() {
+  ['tot_v', 'tot_dot'].forEach(id => document.getElementById(id)?.setAttribute('display', 'none'));
+  const tip = document.getElementById('tot_tip'); if (tip) tip.textContent = '';
+}
+
+// ── ventana ──
+function totHTML() {
+  const t = state._tot, { rows, closed } = totRows();
+  const colors = {}; rows.forEach(r => { colors[r.ticker] = r.color; });
+  const sum = k => rows.reduce((s, r) => s + r[k], 0);
+  const inv = sum('inv'), val = sum('val'), pnl = sum('pnl'), divs = sum('divs') + closed, total = pnl + divs;
+  const kpi = (l, v, c, sub) => `<div class="metric-card" style="border-left:3px solid ${c};min-width:0;overflow:hidden"><div class="metric-label">${l}</div><div class="metric-value" style="color:${c}">${v}</div>${sub || ''}</div>`;
+  const sgn = v => (v >= 0 ? '+' : '−') + fmtEUR(Math.abs(v));
+  const kpis = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:10px 0 14px">
+    ${kpi('INVERTIDO', fmtEUR(inv), '#2563eb')}
+    ${kpi('VALOR ACTUAL ACCIONES', fmtEUR(val), '#0284c7')}
+    ${kpi('G/P POR PRECIO', sgn(pnl), totCol(pnl), `<div style="font-size:11px;font-weight:600;color:${totCol(pnl)}">${inv ? totPct(pnl / inv * 100, 2) : ''}</div>`)}
+    ${kpi('DIVIDENDOS COBRADOS', fmtEUR(divs), '#16a34a')}
+    ${kpi('TOTAL GANADO', sgn(total), totCol(total), `<div style="font-size:11px;font-weight:600;color:${totCol(total)}">${inv ? totPct(total / inv * 100, 2) : ''} sobre lo invertido</div>`)}
+  </div>`;
+
+  const arrow = c => t.sort.col === c ? (t.sort.dir > 0 ? ' ▲' : ' ▼') : '';
+  const th = (c, l, left) => `<th style="cursor:pointer;white-space:nowrap;${left ? '' : 'text-align:right'}" onclick="totSort('${c}')">${l}${arrow(c)}</th>`;
+  const body = rows.map(r => `<tr>
+      <td style="white-space:nowrap"><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:${r.color};margin-right:6px;vertical-align:middle"></span><b style="color:#1d4ed8">${esc(r.ticker)}</b></td>
+      <td style="max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px">${esc(r.name)}</td>
+      <td style="text-align:right">${state.privacyMode ? '•••' : (+r.shares).toLocaleString('es-ES', { maximumFractionDigits: 4 })}</td>
+      <td style="text-align:right">${fmtEUR(r.inv)}</td>
+      <td style="text-align:right">${fmtEUR(r.val)}${r.noPrice ? ' <span title="Sin precio en vivo: se usa el coste" style="color:#b45309">*</span>' : ''}</td>
+      <td style="text-align:right;font-weight:600;color:${totCol(r.pnl)}">${sgn(r.pnl)}</td>
+      <td style="text-align:right;color:${totCol(r.pnl)}">${totPct(r.pnlPct)}</td>
+      <td style="text-align:right;color:#16a34a;font-weight:600">${fmtEUR(r.divs)}</td>
+      <td style="text-align:right;font-weight:700;color:${totCol(r.total)}">${sgn(r.total)}</td>
+      <td style="text-align:right;font-weight:700;color:${totCol(r.total)}">${totPct(r.totalPct)}</td></tr>`).join('');
+  const closedRow = closed > 0.005 ? `<tr style="color:#64748b"><td colspan="2" style="font-size:12px">Posiciones ya cerradas (solo dividendos cobrados)</td><td></td><td></td><td></td><td></td><td></td>
+      <td style="text-align:right;color:#16a34a;font-weight:600">${fmtEUR(closed)}</td><td style="text-align:right;font-weight:700;color:${totCol(closed)}">${sgn(closed)}</td><td></td></tr>` : '';
+  const foot = `<tr style="font-weight:800"><td colspan="3">TOTAL</td><td style="text-align:right">${fmtEUR(inv)}</td><td style="text-align:right">${fmtEUR(val)}</td>
+      <td style="text-align:right;color:${totCol(pnl)}">${sgn(pnl)}</td><td style="text-align:right;color:${totCol(pnl)}">${inv ? totPct(pnl / inv * 100) : ''}</td>
+      <td style="text-align:right;color:#16a34a">${fmtEUR(divs)}</td><td style="text-align:right;color:${totCol(total)}">${sgn(total)}</td><td style="text-align:right;color:${totCol(total)}">${inv ? totPct(total / inv * 100) : ''}</td></tr>`;
+
+  const S = t.series[t.range] || {};
+  const rangeBtns = Object.entries(TOT_RANGES).map(([k, [l]]) => `<button class="${t.range === k ? 'btn' : 'btn-gray'}" style="padding:4px 10px;font-size:11px" onclick="totSetRange('${k}')">${l}</button>`).join('');
+  const scaleBtns = [[false, 'Lineal'], [true, 'Logarítmica']].map(([v, l]) => `<button class="${t.log === v ? 'btn' : 'btn-gray'}" style="padding:4px 10px;font-size:11px" onclick="totSetLog(${v})">${l}</button>`).join('');
+  const legend = rows.map(r => {
+    const s = S[r.ticker], off = !!t.hidden[r.ticker], ok = Array.isArray(s);
+    const ch = ok ? totPct((s[s.length - 1][1] / s[0][1] - 1) * 100, 0) : (s === 'fail' ? 'sin datos' : '…');
+    return `<span onclick="totToggle('${esc(r.ticker)}')" title="Clic para ${off ? 'mostrar' : 'ocultar'}" style="cursor:pointer;display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;border:1px solid ${r.color};font-size:11px;margin:2px 4px 2px 0;opacity:${off ? .35 : 1};${off ? 'text-decoration:line-through' : ''}">
+      <span style="width:8px;height:8px;border-radius:50%;background:${r.color}"></span><b>${esc(r.ticker)}</b><span style="color:${ok ? totCol(parseFloat(ch.replace('−', '-'))) : '#94a3b8'}">${ch}</span></span>`;
+  }).join('');
+
+  return `
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <h3 style="margin:0;flex:1">📈 Totales de la cartera</h3>
+      <button class="btn-gray" style="padding:5px 10px;font-size:12px" onclick="closeModal()">✕ Cerrar</button>
+    </div>
+    ${kpis}
+    <div style="overflow-x:auto;margin-bottom:6px"><table style="min-width:900px">
+      <thead><tr>${th('ticker', 'Acción', true)}<th>Empresa</th>${th('shares', 'Acciones')}${th('inv', 'Invertido')}${th('val', 'Valor actual')}${th('pnl', 'G/P precio €')}${th('pnlPct', 'G/P %')}${th('divs', 'Dividendos')}${th('total', 'Total ganado €')}${th('totalPct', 'Total %')}</tr></thead>
+      <tbody>${body}${closedRow}</tbody><tfoot>${foot}</tfoot></table></div>
+    <div style="font-size:11px;color:#94a3b8;margin-bottom:14px"><b>Total ganado</b> = (valor actual − invertido) + dividendos cobrados (netos de comisiones). No incluye ventas ya realizadas. ${rows.some(r => r.noPrice) ? '<span style="color:#b45309">*</span> Sin precio en vivo: se usa el coste.' : ''}</div>
+    <div style="border:1px solid rgba(148,163,184,.35);border-radius:10px;padding:12px">
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
+        <b style="font-size:13px">Recorrido de las acciones</b><span style="font-size:11px;color:#94a3b8">variación % desde el inicio del periodo</span><span style="flex:1"></span>
+        <div style="display:flex;gap:4px">${scaleBtns}</div><div style="display:flex;gap:4px">${rangeBtns}</div>
+      </div>
+      ${t.loading ? `<div style="height:4px;background:rgba(148,163,184,.3);border-radius:2px;overflow:hidden;margin-bottom:6px"><div style="height:100%;width:${t.total ? (t.done / t.total * 100).toFixed(0) : 0}%;background:#2563eb"></div></div>` : ''}
+      ${totChartHTML(colors)}
+      <div style="margin-top:8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap"><button class="btn-gray" style="font-size:11px;padding:3px 9px" onclick="totAll(true)">Mostrar todas</button><button class="btn-gray" style="font-size:11px;padding:3px 9px" onclick="totAll(false)">Ocultar todas</button><span style="font-size:11px;color:#94a3b8">Clic en una acción para ocultarla o mostrarla.</span></div>
+      <div style="margin-top:6px">${legend}</div>
+    </div>`;
+}
+</script>
+<script>
 
 // NOTA: sleep(ms) ya está definido en js/utils/helpers.js (cargado antes de
 // este bloque inline), así que NO se redeclara aquí — hacerlo causaba un
@@ -4759,6 +4976,7 @@ function renderPortfolio() {
   <button class="btn-danger" style="font-size:11px;padding:5px 10px" onclick="deletePosition()">🗑 Eliminar</button>
   <button class="btn-green" style="font-size:11px;padding:5px 10px" onclick="openAddAlert()">🔔 Alerta</button>
   <button class="btn" style="font-size:11px;padding:5px 10px;background:#7c3aed" onclick="openOppModal()" title="Analiza tu cartera y sugiere qué comprar ahora">🎯 Oportunidades</button>
+  <button class="btn" style="font-size:11px;padding:5px 10px;background:#0f766e" onclick="openTotModal()" title="Total ganado por acción (precio + dividendos) y gráfica de todas ellas">📈 Totales</button>
   <button class="btn" style="font-size:15px;padding:5px 9px;line-height:1" onclick="openImportBroker()" title="Importar extracto de broker">📥</button>
   <button class="btn" style="font-size:15px;padding:5px 9px;line-height:1" onclick="exportCarteraExcel()" title="Exportar cartera a Excel">📊</button>
   <button class="btn" style="font-size:15px;padding:5px 9px;line-height:1" onclick="openSnapshotCartera(this)" title="Snapshot — Informe visual de cartera">📸</button>
