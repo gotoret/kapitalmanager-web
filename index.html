@@ -1250,7 +1250,7 @@ function oppHTML() {
 // ═══════════════════════════════════════════════════════════
 const TOT_RANGES = { '1y': ['1A', '1wk'], '3y': ['3A', '1wk'], '5y': ['5A', '1wk'], '10y': ['10A', '1mo'] };
 state._tot = { range: '5y', log: false, sort: { col: 'total', dir: -1 }, series: {}, loading: false, done: 0, total: 0, hidden: {},
-  src: 'web', net: false, divs: {}, divLoading: false, divDone: 0, divTotal: 0, open: {} };
+  src: 'web', net: false, basis: 'ex', divs: {}, divLoading: false, divDone: 0, divTotal: 0, open: {} };
 const totColor = i => `hsl(${Math.round((i * 137.508) % 360)},68%,${i % 2 ? 40 : 50}%)`;
 const totPct = (v, d = 1) => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(d) + '%';
 const totCol = v => (v >= 0 ? '#16a34a' : '#dc2626');
@@ -1281,43 +1281,82 @@ function totTimeline(ticker, pos) {
   return { ev: [{ d: entry, sh: cur }], fromTx: false, note: txs.length ? 'Las transacciones no cuadran con las acciones actuales: se usa la fecha de entrada y las acciones actuales.' : '' };
 }
 
-// Dividendos de internet × acciones que se tenían el día ex-dividendo (cobra quien compró antes de esa fecha)
+// Retraso típico entre fecha ex-dividendo y fecha de cobro, solo cuando no hay fecha de pago real
+const TOT_PAY_LAG = [[/\.(MC|MAD)$/, 5], [/\.L$/, 35], [/\.(DE|F|BE|MU|DU)$/, 3], [/\.(PA|NX)$/, 3], [/\.AS$/, 4], [/\.MI$/, 3], [/\.(SW|VX)$/, 3]];
+const totPayLagDays = tk => { const m = TOT_PAY_LAG.find(x => x[0].test(String(tk).toUpperCase())); return m ? m[1] : 25; };
+const totISO = ms => new Date(ms).toISOString().slice(0, 10);
+
+// Cada dividendo: fecha ex-dividendo (derecho), fecha de cobro (real si la da FMP, si no estimada) × acciones que se tenían
 function totDivCalc(ticker, pos) {
-  const D = state._tot.divs[ticker];
+  const t = state._tot, D = t.divs[ticker];
   if (!D) return { loading: true };
   if (D === 'fail') return { fail: true };
   const tl = totTimeline(ticker, pos);
-  const today = new Date().toISOString().slice(0, 10);
+  const today = totISO(Date.now());
   const ret = retencionOrigenPct(ticker, D.cur);
-  const pays = []; let gross = 0, net = 0;
+  const firstEntry = tl.ev.length ? tl.ev[0].d : null;
+  const pays = [], pending = [];
+  let gross = 0, net = 0, pendGross = 0, before = 0;
   D.list.forEach(dv => {
-    const d = new Date(dv.t).toISOString().slice(0, 10);
-    if (d > today) return;
-    let sh = tl.ev.filter(e => e.d < d).reduce((s, e) => s + e.sh, 0);
-    if (tl.fromTx) sh *= (D.splits || []).filter(sp => sp.t > dv.t).reduce((f, sp) => f * sp.num / sp.den, 1);   // dividendos ajustados por splits
-    if (!(sh > 1e-9)) return;
+    const ex = totISO(dv.t);
+    if (ex > today) return;                                              // anunciado pero aún sin ex-dividendo
+    const payD = totISO(dv.pay || (dv.t + totPayLagDays(ticker) * 86400e3));
+    const isPaid = payD <= today;
+    // Acciones: por defecto las que se tenían antes del ex-dividendo (derecho real); opcionalmente las de la fecha de cobro
+    const byPay = t.basis === 'pay' && isPaid;
+    let sh = tl.ev.filter(e => byPay ? e.d <= payD : e.d < ex).reduce((s, e) => s + e.sh, 0);
+    if (tl.fromTx) sh *= (D.splits || []).filter(sp => sp.t > dv.t).reduce((f, sp) => f * sp.num / sp.den, 1);   // importes ajustados por splits
+    if (!(sh > 1e-9)) { if (firstEntry && (byPay ? payD : ex) < firstEntry) before++; return; }
     const g = toEUR(sh * dv.amount, D.cur), n = g * (1 - ret);
-    gross += g; net += n; pays.push({ d, sh, per: dv.amount, cur: D.cur, g, n });
+    const row = { d: ex, pay: payD, payEst: !!dv.payEst, sh, per: dv.amount, cur: D.cur, g, n };
+    if (isPaid) { gross += g; net += n; pays.push(row); } else { pendGross += g; pending.push(row); }
   });
-  return { gross, net, pays, note: tl.note, ret, cur: D.cur };
+  return { gross, net, pays, pending, pendGross, before, note: tl.note, ret, cur: D.cur, realPay: pays.filter(x => !x.payEst).length, fmp: !!D.fmp };
 }
 
-async function totFetchDivs(ticker) {
-  const cache = ls.get('km_div_hist_v1', {});
+// FMP: fecha de pago REAL (paymentDate) de cada dividendo (misma API que ya usa la app)
+async function totFetchFMPDivs(ticker) {
+  if (!state.fmpKey) return [];
+  try {
+    const res = await fmpFetch(`https://financialmodelingprep.com/stable/dividends?symbol=${encodeURIComponent(ticker)}&apikey=${state.fmpKey}`, { signal: AbortSignal.timeout(10000) });
+    if (!res.ok) return [];
+    const arr = await res.json();
+    if (!Array.isArray(arr)) return [];
+    return arr.map(x => {
+      const t = Date.parse(String(x.date || '').slice(0, 10) + 'T00:00:00Z');
+      const pay = x.paymentDate ? Date.parse(String(x.paymentDate).slice(0, 10) + 'T00:00:00Z') : NaN;
+      return { t, amount: +(x.adjDividend ?? x.dividend), pay: isFinite(pay) ? pay : null };
+    }).filter(x => isFinite(x.t) && x.amount > 0);
+  } catch (e) { return []; }
+}
+
+async function totFetchDivs(ticker, curFallback) {
+  const cache = ls.get('km_div_hist_v2', {});
   const c = cache[ticker];
   if (c && Date.now() - c.ts < 24 * 3600e3) return c;
-  const j = await fetchYahooChartJSON(ticker, 'max', '1mo', true);
+  // Yahoo (ex-fechas, importes, splits; barras semanales para no perder pagos) + FMP (fechas de pago reales)
+  const [j, fm] = await Promise.all([fetchYahooChartJSON(ticker, 'max', '1wk', true).catch(() => null), totFetchFMPDivs(ticker)]);
   const r = j?.chart?.result?.[0];
-  if (!r) return null;
-  let cur = r.meta?.currency || 'EUR', div = 1;
+  let cur = r?.meta?.currency || curFallback || 'EUR', div = 1;
   if (cur === 'GBp' || cur === 'GBX') { cur = 'GBP'; div = 100; }
-  else if (!r.meta?.currency && ticker.toUpperCase().endsWith('.L')) { cur = 'GBP'; div = 100; }
-  const list = Object.values(r.events?.dividends || {}).map(e => ({ t: e.date * 1000, amount: e.amount / div }))
+  else if (r && !r.meta?.currency && ticker.toUpperCase().endsWith('.L')) { cur = 'GBP'; div = 100; }
+  const list = Object.values(r?.events?.dividends || {}).map(e => ({ t: e.date * 1000, amount: e.amount / div, pay: null, payEst: true, src: 'yahoo' }))
     .filter(e => e.amount > 0 && isFinite(e.t)).sort((a, b) => a.t - b.t);
-  const splits = Object.values(r.events?.splits || {}).map(e => ({ t: e.date * 1000, num: +e.numerator, den: +e.denominator }))
+  const splits = Object.values(r?.events?.splits || {}).map(e => ({ t: e.date * 1000, num: +e.numerator, den: +e.denominator }))
     .filter(e => e.num > 0 && e.den > 0 && isFinite(e.t));
-  const out = { ts: Date.now(), cur, list, splits };
-  const cc = ls.get('km_div_hist_v1', {}); cc[ticker] = out; ls.set('km_div_hist_v1', cc);
+  // Se enlaza cada dividendo de Yahoo con el de FMP más cercano (±20 días) para tomar su fecha de pago real
+  const used = new Set();
+  list.forEach(y => {
+    let bi = -1, bd = 20 * 86400e3 + 1;
+    fm.forEach((f, k) => { const d = Math.abs(f.t - y.t); if (!used.has(k) && d < bd) { bd = d; bi = k; } });
+    if (bi >= 0) { used.add(bi); if (fm[bi].pay) { y.pay = fm[bi].pay; y.payEst = false; } }
+  });
+  // Dividendos que FMP tiene y Yahoo no (p. ej. extraordinarios); en acciones de Londres no se mezclan por la unidad (peniques)
+  if (!ticker.toUpperCase().endsWith('.L')) fm.forEach((f, k) => { if (!used.has(k)) list.push({ t: f.t, amount: f.amount, pay: f.pay, payEst: !f.pay, src: 'fmp' }); });
+  list.sort((a, b) => a.t - b.t);
+  if (!list.length && !r && !fm.length) return null;               // sin datos de ninguna fuente
+  const out = { ts: Date.now(), cur, list, splits, fmp: fm.length > 0 };
+  const cc = ls.get('km_div_hist_v2', {}); cc[ticker] = out; ls.set('km_div_hist_v2', cc);
   return out;
 }
 
@@ -1340,7 +1379,7 @@ async function totLoadDivs() {
     while (i < todo.length) {
       const tk = todo[i++];
       let d = null;
-      try { d = await totFetchDivs(tk); } catch (e) {}
+      try { d = await totFetchDivs(tk, (state.positions.find(q => q.ticker === tk) || {}).currency); } catch (e) {}
       t.divs[tk] = d || 'fail';
       t.divDone++; totRender();
     }
@@ -1434,6 +1473,7 @@ function totSetRange(r) { state._tot.range = r; totRender(); totLoad(r); }
 function totSetLog(v) { state._tot.log = !!v; totRender(); }
 function totSort(col) { const s = state._tot.sort; s.dir = s.col === col ? -s.dir : (col === 'ticker' ? 1 : -1); s.col = col; totRender(); }
 function totSetSrc(v) { state._tot.src = v; totRender(); if (v === 'web') totLoadDivs(); }
+function totSetBasis(v) { state._tot.basis = v; totRender(); }
 function totSetNet(v) { state._tot.net = !!v; totRender(); }
 function totOpen(tk) { const o = state._tot.open; if (o[tk]) delete o[tk]; else o[tk] = true; totRender(); }
 function totToggle(tk) { const h = state._tot.hidden; if (h[tk]) delete h[tk]; else h[tk] = true; totRender(); }
@@ -1512,12 +1552,19 @@ function totDetailHTML(r) {
   const c = r.calc;
   if (!c || !c.pays) return `<div style="font-size:12px;color:#64748b">${r.divState === 'fail' ? 'No se pudo obtener el histórico de dividendos de internet; se usan tus registros.' : r.divState === 'mine' ? 'Importe según tus registros de la pestaña Dividendos.' : '⏳ Calculando…'}</div>`;
   const fmtD = d => d.split('-').reverse().join('/');
-  const lines = c.pays.slice().reverse().map(p => `<tr><td>${fmtD(p.d)}</td><td style="text-align:right">${state.privacyMode ? '•••' : (+p.sh).toLocaleString('es-ES', { maximumFractionDigits: 4 })}</td>
-      <td style="text-align:right">${(+p.per).toLocaleString('es-ES', { maximumFractionDigits: 4 })} ${esc(p.cur)}</td><td style="text-align:right">${fmtEUR(p.g)}</td><td style="text-align:right;font-weight:600">${fmtEUR(p.n)}</td></tr>`).join('');
-  return `<div style="font-size:12px;margin-bottom:6px"><b>${c.pays.length}</b> pagos desde que entró en cartera · bruto <b>${fmtEUR(c.gross)}</b> · neto de retención en origen (${(c.ret * 100).toFixed(1).replace('.0', '')}%) <b>${fmtEUR(c.net)}</b>
+  const sh = x => state.privacyMode ? '•••' : (+x).toLocaleString('es-ES', { maximumFractionDigits: 4 });
+  const line = (p, muted) => `<tr style="${muted ? 'color:#94a3b8' : ''}"><td>${fmtD(p.d)}</td>
+      <td>${fmtD(p.pay)} ${p.payEst ? '<span title="Fecha estimada (sin dato real de pago)" style="color:#b45309">≈</span>' : '<span title="Fecha de pago real" style="color:#16a34a">✔</span>'}</td>
+      <td style="text-align:right">${sh(p.sh)}</td><td style="text-align:right">${(+p.per).toLocaleString('es-ES', { maximumFractionDigits: 4 })} ${esc(p.cur)}</td>
+      <td style="text-align:right">${fmtEUR(p.g)}</td><td style="text-align:right;font-weight:600">${fmtEUR(p.n)}</td></tr>`;
+  const head = '<thead><tr><th>Fecha ex-dividendo</th><th>Fecha de cobro</th><th style="text-align:right">Acciones</th><th style="text-align:right">Dividendo/acción</th><th style="text-align:right">Bruto</th><th style="text-align:right">Neto</th></tr></thead>';
+  return `<div style="font-size:12px;margin-bottom:6px"><b>${c.pays.length}</b> pagos cobrados desde que entró en cartera (<b>${c.realPay}</b> con fecha de pago real${c.pays.length - c.realPay ? `, ${c.pays.length - c.realPay} con fecha estimada ≈` : ''}) · bruto <b>${fmtEUR(c.gross)}</b> · neto de retención en origen (${(c.ret * 100).toFixed(1).replace('.0', '')}%) <b>${fmtEUR(c.net)}</b>
       · tus registros: <b>${fmtEUR(r.mine)}</b>${Math.abs(r.mine - c.gross) > 0.5 ? ` <span style="color:#b45309">(diferencia ${fmtEUR(c.gross - r.mine)})</span>` : ''}</div>
     ${c.note ? `<div style="font-size:11px;color:#b45309;margin-bottom:6px">⚠️ ${esc(c.note)}</div>` : ''}
-    ${c.pays.length ? `<div style="max-height:220px;overflow:auto"><table style="min-width:520px;font-size:11px"><thead><tr><th>Fecha ex-dividendo</th><th style="text-align:right">Acciones en esa fecha</th><th style="text-align:right">Dividendo/acción</th><th style="text-align:right">Bruto</th><th style="text-align:right">Neto</th></tr></thead><tbody>${lines}</tbody></table></div>` : '<div style="font-size:12px;color:#64748b">Sin dividendos desde la fecha de entrada.</div>'}`;
+    ${c.before ? `<div style="font-size:11px;color:#64748b;margin-bottom:6px">${c.before} dividendo${c.before === 1 ? '' : 's'} anterior${c.before === 1 ? '' : 'es'} a tu entrada en cartera: no cuenta${c.before === 1 ? '' : 'n'}.</div>` : ''}
+    ${c.pays.length ? `<div style="max-height:240px;overflow:auto"><table style="min-width:560px;font-size:11px">${head}<tbody>${c.pays.slice().reverse().map(p => line(p)).join('')}</tbody></table></div>` : '<div style="font-size:12px;color:#64748b">Sin dividendos cobrados desde la fecha de entrada.</div>'}
+    ${c.pending.length ? `<div style="font-size:11px;margin:8px 0 4px;color:#64748b"><b>Pendientes de cobro</b> (ex-dividendo ya pasado, pago aún por llegar; no suman al total): ${fmtEUR(c.pendGross)} bruto</div>
+      <table style="min-width:560px;font-size:11px">${head}<tbody>${c.pending.map(p => line(p, true)).join('')}</tbody></table>` : ''}`;
 }
 
 function totHTML() {
@@ -1542,7 +1589,9 @@ function totHTML() {
   const controls = `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
       <span style="font-size:12px;font-weight:600">Dividendos:</span>
       <div style="display:flex;gap:4px">${seg(t.src, [['web', '🌐 Histórico de internet', "totSetSrc('web')"], ['mine', '📝 Mis registros', "totSetSrc('mine')"]])}</div>
-      ${t.src === 'web' ? `<div style="display:flex;gap:4px">${seg(t.net, [[false, 'Bruto', 'totSetNet(false)'], [true, 'Neto de retención en origen', 'totSetNet(true)']])}</div>` : ''}
+      ${t.src === 'web' ? `<div style="display:flex;gap:4px">${seg(t.net, [[false, 'Bruto', 'totSetNet(false)'], [true, 'Neto de retención en origen', 'totSetNet(true)']])}</div>
+      <span style="font-size:12px;font-weight:600">Acciones según:</span>
+      <div style="display:flex;gap:4px">${seg(t.basis, [['ex', 'Fecha ex-dividendo (derecho)', "totSetBasis('ex')"], ['pay', 'Fecha de cobro', "totSetBasis('pay')"]])}</div>` : ''}
       <span style="font-size:11px;color:#94a3b8">Clic en un importe de dividendos para ver el detalle de cada pago.</span></div>`;
 
   const arrow = c => t.sort.col === c ? (t.sort.dir > 0 ? ' ▲' : ' ▼') : '';
@@ -1585,7 +1634,7 @@ function totHTML() {
     <div style="overflow-x:auto;margin-bottom:6px"><table style="min-width:900px">
       <thead><tr>${th('ticker', 'Acción', true)}<th>Empresa</th>${th('shares', 'Acciones')}${th('inv', 'Invertido')}${th('val', 'Valor actual')}${th('pnl', 'G/P precio €')}${th('pnlPct', 'G/P %')}${th('divs', 'Dividendos')}${th('total', 'Total ganado €')}${th('totalPct', 'Total %')}</tr></thead>
       <tbody>${body}${closedBody}</tbody><tfoot>${foot}</tfoot></table></div>
-    <div style="font-size:11px;color:#94a3b8;margin-bottom:14px"><b>Total ganado</b> = (valor actual − invertido) + dividendos cobrados. Con «histórico de internet», cada dividendo (fecha ex-dividendo e importe por acción, de Yahoo Finance) se multiplica por las acciones que tenías ese día según tus transacciones o tu fecha de entrada; solo cobra quien compró antes de la fecha ex-dividendo. Se convierte a euros al cambio actual. No incluye ventas ya realizadas. ${rows.some(r => r.noPrice) ? '<span style="color:#b45309">*</span> Sin precio en vivo: se usa el coste.' : ''}</div>
+    <div style="font-size:11px;color:#94a3b8;margin-bottom:14px"><b>Total ganado</b> = (valor actual − invertido) + dividendos cobrados. Con «histórico de internet», cada dividendo (fecha ex-dividendo e importe por acción de Yahoo Finance; fecha de pago real de FMP cuando existe, y estimada ≈ cuando no) se multiplica por las acciones que tenías: por defecto las anteriores a la fecha ex-dividendo, que es lo que da derecho a cobrarlo (también puedes usar las de la fecha de cobro). Solo cuenta lo ya cobrado hasta hoy; lo pendiente se muestra aparte. Se convierte a euros al cambio actual. No incluye ventas ya realizadas. ${rows.some(r => r.noPrice) ? '<span style="color:#b45309">*</span> Sin precio en vivo: se usa el coste.' : ''}</div>
     <div style="border:1px solid rgba(148,163,184,.35);border-radius:10px;padding:12px">
       <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px">
         <b style="font-size:13px">Recorrido de las acciones</b><span style="font-size:11px;color:#94a3b8">variación % desde el inicio del periodo</span><span style="flex:1"></span>
