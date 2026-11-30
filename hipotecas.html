@@ -97,33 +97,44 @@ const fmtEur = (n) => (n==null||isNaN(n)) ? '—' : new Intl.NumberFormat('es-ES
 const fmtEur2 = (n) => (n==null||isNaN(n)) ? '—' : new Intl.NumberFormat('es-ES',{style:'currency',currency:'EUR',minimumFractionDigits:2,maximumFractionDigits:2}).format(n);
 const fmtPct = (n,d=1) => (n==null||isNaN(n)) ? '—' : new Intl.NumberFormat('es-ES',{style:'percent',minimumFractionDigits:d,maximumFractionDigits:d}).format(n);
 
-/* ---------- DATOS DE TIPOS DE INTERÉS (OCTUBRE 2026) ----------
+/* ---------- DATOS DE TIPOS DE INTERÉS (NOVIEMBRE 2026) ----------
+   Fuentes: Rankia "Mejores hipotecas" (actualizado 24/11/2026), HelpMyCash y comparadores de noviembre 2026.
+   Euríbor 12M: media de noviembre 2026 = 3,315 % (se usa 3,31 %). TIN posterior (mixtas) = euríbor + diferencial.
    Cada oferta rellena: tipo, TIN, años fijos / TIN posterior (mixtas), euríbor, diferencial, revisión,
    productos vinculados, comisión de apertura, plazo máx., LTV máx. (aportación = 100 - LTV),
    edad máx. al vencimiento y umbral de endeudamiento (0,35 = recomendación del Banco de España).
+   Todos los TIN son BONIFICADOS (con nómina, seguros, etc.); sin vinculaciones suelen subir ~1 punto.
    Notas: Bankinter cobra 500 € fijos (≈0,2 % sobre 250.000 €); Pibank financia hasta 90 % del precio
-   con tope 80 % de tasación (se usa 80 %); Banca March edad máx. 70; Cajamar admite hasta 80 (habitual 75). */
+   con tope 80 % de tasación (se usa 80 %); Banca March edad máx. 70 y préstamo mínimo 200.000 €;
+   Cajamar admite hasta 80 (habitual 75); BBVA 2,85 % es para plazo de 15 años (16-30 años ≈ 2,95 %).
+   linkedAnnual (coste anual de vinculados): estimación; en BBVA, Openbank y MyInvestor es orientativa. */
+const EURIBOR_ACTUAL = 3.31;
 const RATE_PRESETS = [
   { value: '', label: '— Personalizado —', tin: null, type: null, fixedYears: null, postFixedTin: null, linkedAnnual: null, euribor: null, spread: null, revisionMonths: null },
-  
+
   // Hipotecas Fijas
-  { value: 'ibercaja_fijo', label: 'Ibercaja · Fija 2,55% (Vamos Fija)', tin: 2.55, type: 'fijo', linkedAnnual: 600, termYears: 25, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
-  { value: 'banca_march_fijo', label: 'Banca March · Fija 2,65% (Avantio)', tin: 2.65, type: 'fijo', linkedAnnual: 500, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 70, debtThreshold: 0.35 },
   { value: 'sabadell_fijo', label: 'Banco Sabadell · Fija 2,75%', tin: 2.75, type: 'fijo', linkedAnnual: 600, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
+  { value: 'ibercaja_fijo', label: 'Ibercaja · Fija 2,75% (Vamos Fija)', tin: 2.75, type: 'fijo', linkedAnnual: 600, termYears: 25, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
+  { value: 'openbank_fijo', label: 'Openbank · Fija 2,80% (nómina 900 € + hogar)', tin: 2.80, type: 'fijo', linkedAnnual: 300, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 80, debtThreshold: 0.35 },
+  { value: 'bbva_fijo', label: 'BBVA · Fija 2,85% (a 15 años)', tin: 2.85, type: 'fijo', linkedAnnual: 600, termYears: 15, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
   { value: 'cajamar_fijo', label: 'Cajamar · Fija 2,85% (HipotecON)', tin: 2.85, type: 'fijo', linkedAnnual: 400, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
   { value: 'caixabank_fijo', label: 'CaixaBank · Fija 2,85% (CasaFácil)', tin: 2.85, type: 'fijo', linkedAnnual: 750, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
+  { value: 'myinvestor_fijo', label: 'MyInvestor · Fija 3,40% (sin vinculaciones, ingresos ≥ 4.000 €)', tin: 3.40, type: 'fijo', linkedAnnual: 0, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
+  { value: 'banca_march_fijo', label: 'Banca March · Fija 3,80% (Avantio)', tin: 3.80, type: 'fijo', linkedAnnual: 500, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 70, debtThreshold: 0.35 },
 
   // Hipotecas Mixtas
-  { value: 'sabadell_mixto', label: 'Banco Sabadell · Mixta 1,80% (3 años fijos)', tin: 1.80, type: 'mixto', fixedYears: 3, postFixedTin: 4.00, linkedAnnual: 600, euribor: 3.5, spread: 0.9, revisionMonths: 12, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
-  { value: 'pibank_mixto', label: 'Pibank · Mixta 1,99% (4 años fijos)', tin: 1.99, type: 'mixto', fixedYears: 4, postFixedTin: 3.80, linkedAnnual: 0, euribor: 3.5, spread: 0.8, revisionMonths: 12, termYears: 35, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
-  { value: 'ibercaja_mixto5', label: 'Ibercaja · Mixta 2,00% (5 años fijos)', tin: 2.00, type: 'mixto', fixedYears: 5, postFixedTin: 3.80, linkedAnnual: 500, euribor: 3.5, spread: 0.9, revisionMonths: 12, termYears: 25, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
+  { value: 'ibercaja_mixto10', label: 'Ibercaja · Mixta 2,40% (10 años fijos)', tin: 2.40, type: 'mixto', fixedYears: 10, postFixedTin: 3.91, linkedAnnual: 500, euribor: EURIBOR_ACTUAL, spread: 0.60, revisionMonths: 12, termYears: 25, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
+  { value: 'ibercaja_mixto5', label: 'Ibercaja · Mixta 2,40% (5 años fijos)', tin: 2.40, type: 'mixto', fixedYears: 5, postFixedTin: 3.91, linkedAnnual: 500, euribor: EURIBOR_ACTUAL, spread: 0.60, revisionMonths: 12, termYears: 25, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
+  { value: 'sabadell_mixto', label: 'Banco Sabadell · Mixta 2,10% (5 años fijos)', tin: 2.10, type: 'mixto', fixedYears: 5, postFixedTin: 4.31, linkedAnnual: 600, euribor: EURIBOR_ACTUAL, spread: 1.00, revisionMonths: 12, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
+  { value: 'pibank_mixto', label: 'Pibank · Mixta 2,70% (4 años fijos, sin vinculaciones)', tin: 2.70, type: 'mixto', fixedYears: 4, postFixedTin: 3.96, linkedAnnual: 0, euribor: EURIBOR_ACTUAL, spread: 0.65, revisionMonths: 12, termYears: 35, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
 
   // Hipotecas Variables
-  { value: 'kutxabank_variable', label: 'Kutxabank · Variable Euríbor+0,49% (1er año 2,00%)', tin: 2.00, type: 'variable', linkedAnnual: 400, euribor: 3.5, spread: 0.49, revisionMonths: 12, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
-  { value: 'sabadell_variable', label: 'Banco Sabadell · Variable Euríbor+0,50% (1er año 1,50%)', tin: 1.50, type: 'variable', linkedAnnual: 500, euribor: 3.5, spread: 0.50, revisionMonths: 12, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
-  { value: 'coinc_variable', label: 'Coinc · Variable Euríbor+0,50% (1er año 2,50%)', tin: 2.50, type: 'variable', linkedAnnual: 0, euribor: 3.5, spread: 0.50, revisionMonths: 12, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
-  { value: 'bankinter_variable', label: 'Bankinter · Variable Euríbor+0,50% (3 años 2,50%)', tin: 2.50, type: 'variable', linkedAnnual: 600, euribor: 3.5, spread: 0.50, revisionMonths: 12, termYears: 30, maxLtv: 80, openingFeePct: 0.2, maxAge: 75, debtThreshold: 0.35 },
-  { value: 'unicaja_variable', label: 'Unicaja · Variable Euríbor+0,55% (1er año 1,90%)', tin: 1.90, type: 'variable', linkedAnnual: 350, euribor: 3.5, spread: 0.55, revisionMonths: 12, termYears: 30, maxLtv: 80, openingFeePct: 0.15, maxAge: 75, debtThreshold: 0.35 },
+  { value: 'sabadell_variable', label: 'Banco Sabadell · Variable Euríbor+0,50% (1er tramo 1,50%)', tin: 1.50, type: 'variable', linkedAnnual: 500, euribor: EURIBOR_ACTUAL, spread: 0.50, revisionMonths: 12, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
+  { value: 'unicaja_variable', label: 'Unicaja · Variable Euríbor+0,55% (1er tramo 2,00%)', tin: 2.00, type: 'variable', linkedAnnual: 350, euribor: EURIBOR_ACTUAL, spread: 0.55, revisionMonths: 12, termYears: 30, maxLtv: 80, openingFeePct: 0.15, maxAge: 75, debtThreshold: 0.35 },
+  { value: 'kutxabank_variable', label: 'Kutxabank · Variable Euríbor+0,49% (1er tramo 2,27%)', tin: 2.27, type: 'variable', linkedAnnual: 400, euribor: EURIBOR_ACTUAL, spread: 0.49, revisionMonths: 12, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
+  { value: 'coinc_variable', label: 'Coinc · Variable Euríbor+0,50% (1er tramo 2,50%)', tin: 2.50, type: 'variable', linkedAnnual: 0, euribor: EURIBOR_ACTUAL, spread: 0.50, revisionMonths: 12, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 75, debtThreshold: 0.35 },
+  { value: 'bankinter_variable', label: 'Bankinter · Variable Euríbor+0,50% (1er tramo 2,50%)', tin: 2.50, type: 'variable', linkedAnnual: 600, euribor: EURIBOR_ACTUAL, spread: 0.50, revisionMonths: 12, termYears: 30, maxLtv: 80, openingFeePct: 0.2, maxAge: 75, debtThreshold: 0.35 },
+  { value: 'banca_march_variable', label: 'Banca March · Variable Euríbor+0,45% (1er tramo 2,95%, desde 200.000 €)', tin: 2.95, type: 'variable', linkedAnnual: 500, euribor: EURIBOR_ACTUAL, spread: 0.45, revisionMonths: 12, termYears: 30, maxLtv: 80, openingFeePct: 0, maxAge: 70, debtThreshold: 0.35 },
 ];
 
 /* ---------- MOTOR FINANCIERO ---------- */
@@ -643,7 +654,7 @@ const INITIAL_STATE = {
   tax: { mode: 'auto', itpPct: 6, ivaPct: 10, ajdPct: 1.5, notary: 900, registry: 500, appraisal: 350, gestoria: 400 },
   mortgage: {
     downPaymentPct: 20, termYears: 30, type: 'fijo', tin: 3.25,
-    euribor: 3.5, spread: 1.0, revisionMonths: 12, fixedYears: 5, postFixedTin: 4.0,
+    euribor: 3.31, spread: 1.0, revisionMonths: 12, fixedYears: 5, postFixedTin: 4.31,
     openingFeePct: 0.5, linkedProductsAnnual: 600, maxLtv: 80, maxAgeAtMaturity: 75, debtThreshold: 0.35,
     ratePreset: ''
   }
@@ -1556,7 +1567,7 @@ const MortgageSection = ({ mortgage, setMortgage, property, amortizations }) => 
   const safeTin = Number(mortgage.tin) || 0;
   const safeOpeningFee = Number(mortgage.openingFeePct) || 0;
   const safeLinked = Number(mortgage.linkedProductsAnnual) || 0;
-  const safeEuribor = Number(mortgage.euribor) || 3.5;
+  const safeEuribor = Number(mortgage.euribor) || 3.31;
   const safeSpread = Number(mortgage.spread) || 1.0;
   const safeRevision = Number(mortgage.revisionMonths) || 12;
   const safeFixedYears = Number(mortgage.fixedYears) || 5;
@@ -1601,9 +1612,9 @@ const MortgageSection = ({ mortgage, setMortgage, property, amortizations }) => 
       type: nextType,
       tin: preset.tin != null ? preset.tin : prev.tin,
       fixedYears: preset.fixedYears != null ? preset.fixedYears : (nextType === 'mixto' ? 5 : prev.fixedYears),
-      postFixedTin: preset.postFixedTin != null ? preset.postFixedTin : (nextType === 'mixto' ? 4.0 : prev.postFixedTin),
+      postFixedTin: preset.postFixedTin != null ? preset.postFixedTin : (nextType === 'mixto' ? 4.31 : prev.postFixedTin),
       linkedProductsAnnual: preset.linkedAnnual != null ? preset.linkedAnnual : 0,
-      euribor: preset.euribor != null ? preset.euribor : 3.5,
+      euribor: preset.euribor != null ? preset.euribor : 3.31,
       spread: preset.spread != null ? preset.spread : 1.0,
       revisionMonths: preset.revisionMonths != null ? preset.revisionMonths : 12,
       termYears: preset.termYears != null ? preset.termYears : prev.termYears,
@@ -1632,7 +1643,7 @@ const MortgageSection = ({ mortgage, setMortgage, property, amortizations }) => 
               {RATE_PRESETS.map(p => <option key={p.value} value={p.value}>{p.label}</option>)}
             </select>
             <NumberField value={safeTin} onChange={v => setMortgage({...mortgage, tin: v, ratePreset: ''})} suffix="%" min={0} max={20} step={0.01} placeholder="Introduce TIN/TAE personalizado" />
-            <p className={helpCls + " mt-1"}>💡 Datos de referencia de octubre 2026. Los tipos reales dependen de vinculaciones y perfil.</p>
+            <p className={helpCls + " mt-1"}>💡 Datos de referencia de noviembre 2026 (euríbor 12M ≈ 3,31 %). Los tipos reales dependen de vinculaciones y perfil.</p>
           </div>
 
           <NumberField label="Comisión apertura" tooltip="Habitual 0%–1%." value={safeOpeningFee} onChange={v => setMortgage({...mortgage, openingFeePct: v})} suffix="%" min={0} max={5} step={0.1} />
